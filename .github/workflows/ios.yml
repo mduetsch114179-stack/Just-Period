@@ -1,0 +1,41 @@
+name: Just Period iPhone build
+on:
+  push:
+    paths: ["JustPeriod-iOS.zip", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Extract native source
+        run: |
+          mkdir -p "$RUNNER_TEMP/JustPeriod"
+          ditto -x -k JustPeriod-iOS.zip "$RUNNER_TEMP/JustPeriod"
+      - name: Run core tests
+        working-directory: ${{ runner.temp }}/JustPeriod
+        run: swift test
+      - name: Generate Xcode project
+        working-directory: ${{ runner.temp }}/JustPeriod
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          swift scripts/make-icon.swift
+          xcodegen generate
+      - name: Compile iPhone simulator app
+        working-directory: ${{ runner.temp }}/JustPeriod
+        run: |
+          set -o pipefail
+          xcodebuild -project PeriodTracker.xcodeproj -scheme PeriodTracker \
+            -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JustPeriod-iPhone-Simulator
+          path: ${{ runner.temp }}/DerivedData/Build/Products/Debug-iphonesimulator/PeriodTracker.app
+          if-no-files-found: error
+          retention-days: 7
