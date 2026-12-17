@@ -3,68 +3,67 @@ on:
   workflow_dispatch:
     inputs:
       build_number:
-        description: New ascending build number
+        description: Unique App Store Connect build number
         required: true
-        default: "1"
-        type: string
-      upload:
-        description: Upload signed app to TestFlight
-        default: false
-        required: true
-        type: boolean
+        default: '2'
 permissions:
   contents: read
+concurrency:
+  group: period-pocket-testflight
+  cancel-in-progress: false
 jobs:
-  release:
-    if: github.ref_name == github.event.repository.default_branch
+  distribute:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Extract native app
+      - name: Extract native source
+        run: unzip -q JustPeriod-iOS.zip -d "$RUNNER_TEMP/JustPeriod"
+      - name: Test core data and calculations
+        working-directory: ${{ runner.temp }}/JustPeriod
+        run: swift test
+      - name: Generate Xcode project
+        working-directory: ${{ runner.temp }}/JustPeriod
         run: |
-          mkdir -p "$RUNNER_TEMP/PeriodPocket"
-          ditto -x -k JustPeriod-iOS.zip "$RUNNER_TEMP/PeriodPocket"
-      - name: Test and generate project
-        working-directory: ${{ runner.temp }}/PeriodPocket
-        run: |
-          swift test
           command -v xcodegen >/dev/null || brew install xcodegen
           swift scripts/make-icon.swift
           xcodegen generate
-      - name: Sign and export
-        working-directory: ${{ runner.temp }}/PeriodPocket
+      - name: Test iPhone behavior and reports
+        working-directory: ${{ runner.temp }}/JustPeriod
+        run: bash scripts/test-ui.sh
+      - name: Sign and verify all three targets
+        working-directory: ${{ runner.temp }}/JustPeriod
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
           PERIOD_POCKET_PROFILE_BASE64: ${{ secrets.PERIOD_POCKET_PROFILE_BASE64 }}
+          PERIOD_POCKET_WIDGETS_PROFILE_BASE64: ${{ secrets.PERIOD_POCKET_WIDGETS_PROFILE_BASE64 }}
+          PERIOD_POCKET_WATCH_PROFILE_BASE64: ${{ secrets.PERIOD_POCKET_WATCH_PROFILE_BASE64 }}
           BUILD_NUMBER: ${{ inputs.build_number }}
         run: bash scripts/sign.sh
-      - name: Upload to TestFlight
-        if: inputs.upload
+      - name: Upload to App Store Connect
         env:
-          API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          : "${API_KEY_ID:?Configure APP_STORE_CONNECT_KEY_ID}"
-          : "${API_ISSUER_ID:?Configure APP_STORE_CONNECT_ISSUER_ID}"
-          : "${API_PRIVATE_KEY:?Configure APP_STORE_CONNECT_PRIVATE_KEY}"
-          [[ "$API_KEY_ID" =~ ^[A-Z0-9]+$ ]]
-          key_dir="$(mktemp -d "$RUNNER_TEMP/period-pocket-api.XXXXXXXX")"
-          trap 'rm -f "$key_dir/AuthKey_${API_KEY_ID}.p8"; rmdir "$key_dir"' EXIT
           umask 077
-          printf '%s' "$API_PRIVATE_KEY" > "$key_dir/AuthKey_${API_KEY_ID}.p8"
-          API_PRIVATE_KEYS_DIR="$key_dir" xcrun altool --upload-app --type ios \
-            --file "$RUNNER_TEMP/period-pocket-export/PeriodTracker.ipa" \
-            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER_ID"
-      - uses: actions/upload-artifact@v4
+          key_dir="$RUNNER_TEMP/period-pocket-api-keys"
+          mkdir -p "$key_dir"
+          key_path="$key_dir/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          trap 'rm -f "$key_path"; rmdir "$key_dir" || true' EXIT
+          printf '%s' "$APP_STORE_CONNECT_PRIVATE_KEY" > "$key_path"
+          API_PRIVATE_KEYS_DIR="$key_dir" xcrun altool --upload-app --type ios --file "$RUNNER_TEMP/period-pocket-export/PeriodTracker.ipa" --apiKey "$APP_STORE_CONNECT_KEY_ID" --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+      - uses: actions/upload-artifact@v6
+        if: always()
         with:
-          name: PeriodPocket-signed-iPhone-app
-          path: ${{ runner.temp }}/period-pocket-export/PeriodTracker.ipa
-          if-no-files-found: error
+          name: PeriodPocket-distribution-validation
+          path: |
+            ${{ runner.temp }}/PeriodPocket-UI.xcresult
+            ${{ runner.temp }}/PeriodPocket-iPhone.png
+            ${{ runner.temp }}/period-pocket-export/PeriodTracker.ipa
           retention-days: 7
